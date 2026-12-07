@@ -1,6 +1,8 @@
 use crate::{
     global::Global,
     graphics::{SCREEN_CONFIG, ScreenWriter},
+    syscall,
+    task::current_task_os_stack_ptr,
 };
 use core::ptr::write_volatile;
 
@@ -82,9 +84,25 @@ fn print_frame(
     );
 }
 
+const SIGSEGV: i32 = 11;
+fn kill_app(frame: &InterruptStackFrame) {
+    let cpl = frame.code_segment.0 & 0x3;
+    if cpl != 3 {
+        // Ring 3でない(ユーザ空間ではない)なら，情報を出力して停止。
+        return;
+    }
+
+    // アプリを強制終了させて元に戻す。
+    let os_stack_ptr = current_task_os_stack_ptr();
+    x86_64::instructions::interrupts::enable();
+    unsafe {
+        syscall::ExitApp(os_stack_ptr, 128 + SIGSEGV);
+    }
+}
 macro_rules! fault_handler_no_error {
     ($fn_name:ident,$exp_name:expr) => {
         extern "x86-interrupt" fn $fn_name(frame: InterruptStackFrame) {
+            kill_app(&frame);
             with_screen_writer(|writer| {
                 print_frame(writer, &frame, $exp_name);
             });
@@ -97,6 +115,7 @@ macro_rules! fault_handler_no_error {
 macro_rules! fault_handler_with_error {
     ($fn_name:ident, $exp_name:expr) => {
         extern "x86-interrupt" fn $fn_name(frame: InterruptStackFrame, error_code: u64) {
+            kill_app(&frame);
             with_screen_writer(|writer| {
                 print_frame(writer, &frame, $exp_name);
                 let color = crate::graphics::PixelColor { r: 0, g: 0, b: 0 };
@@ -148,6 +167,7 @@ extern "x86-interrupt" fn int_handler_pf(
     frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
+    kill_app(&frame);
     with_screen_writer(|writer| {
         print_frame(writer, &frame, "#PF");
         let color = crate::graphics::PixelColor { r: 0, g: 0, b: 0 };

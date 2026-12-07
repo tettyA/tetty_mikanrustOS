@@ -13,6 +13,8 @@ pub enum KernelError {
     InvalidFormat,
     /// 指定された ID のタスクが存在しない (本家の `kNoSuchTask`)
     NoSuchTask,
+    /// ELF以外の実行不可ファイル
+    InvalidFile,
 }
 
 /// カーネル内の処理結果。エラー側は常に [`KernelError`]。

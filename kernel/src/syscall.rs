@@ -728,8 +728,13 @@ SyscallEntry:  # void SyscallEntry(void);
     sysretq    # ユーザーモードへ復帰 (RIP <- RCX, RFLAGS <- R11)
 .Lexit:
     # アプリ終了時のスタック復帰処理
-    mov rsp, rax # rax は task.os_stack_ptr (CallApp 実行直前の OS スタックに復帰)
-    mov eax, edx # edx は exit_code (第1戻り値として EAX に設定)
+    mov rdi, rax
+    mov esi, edx
+    jmp ExitApp
+.global ExitApp  # void ExitApp(uint64_t rsp, int32_t ret_val);
+ExitApp:
+    mov rsp, rdi
+    mov eax, esi
     pop r15
     pop r14
     pop r13
@@ -750,6 +755,7 @@ unsafe extern "C" {
         rsp: u64,
         os_stack_ptr: *mut u64,
     ) -> i32;
+    pub fn ExitApp(rsp: u64, ret_val: i32) -> !;
 }
 /// MSR を設定して syscall / sysret 命令を有効化する (本家 InitializeSyscall 相当)
 pub fn init_syscall() {

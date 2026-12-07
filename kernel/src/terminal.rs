@@ -418,10 +418,7 @@ impl Terminal {
 
         // ELF 形式ではない場合はフラットバイナリとして実行
         if !file_buf.starts_with(b"\x7fELF") {
-            let f: extern "C" fn() = unsafe { core::mem::transmute(file_buf.as_ptr()) };
-            x86_64::instructions::interrupts::enable();
-            f();
-            return Ok(());
+            return Err(crate::error::KernelError::InvalidFile);
         }
 
         let _pml4 = setup_pml4()?;
