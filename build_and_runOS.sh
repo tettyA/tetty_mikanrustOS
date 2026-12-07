@@ -43,12 +43,22 @@ fi
 $HOME/osbook/devenv/make_image.sh ./disk.img ./mnt $ORIGINAL_DIR/Loader.efi $ORIGINAL_DIR/kernel.elf
 # 2. マウントして apps 配下の実行ファイルをすべてコピー
 $HOME/osbook/devenv/mount_image.sh ./disk.img ./mnt
+if [ -n "${APPS_DIR:-}" ]; then
+    sudo mkdir -p "./mnt/$APPS_DIR"
+fi
 if [ -d "$ORIGINAL_DIR/apps" ]; then
     for APP in $(ls "$ORIGINAL_DIR/apps"); do
         if [ -f "$ORIGINAL_DIR/apps/$APP/$APP" ]; then
-            sudo cp "$ORIGINAL_DIR/apps/$APP/$APP" ./mnt/
+            sudo cp "$ORIGINAL_DIR/apps/$APP/$APP" "./mnt/${APPS_DIR:+$APPS_DIR/}"
         fi
     done
+fi
+
+# 25a 動作確認用のサブディレクトリ・テストファイル配置
+sudo mkdir -p ./mnt/subdir
+printf 'hello from subdir!\n' | sudo tee ./mnt/subdir/hello.txt > /dev/null
+if [ -f "$ORIGINAL_DIR/apps/rpn/rpn" ]; then
+    sudo cp "$ORIGINAL_DIR/apps/rpn/rpn" ./mnt/subdir/
 fi
 
 sleep 0.5

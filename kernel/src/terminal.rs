@@ -52,6 +52,35 @@ fn free_pml4() -> Result<()> {
     };
     crate::memory_manager::MEMORY_MANAGER.with(|mm| mm.free(frame, 1))
 }
+
+fn list_all_entries(term: &mut Terminal, mut dir_cluster: usize) {
+    let entries_per_cluster =
+        crate::fat::bytes_per_cluster() / core::mem::size_of::<crate::fat::DirectoryEntry>();
+
+    while dir_cluster != crate::fat::END_OF_CLUSTER_CHAIN {
+        let dir = unsafe {
+            let ptr = crate::fat::get_sector_by_cluster::<crate::fat::DirectoryEntry>(dir_cluster);
+            core::slice::from_raw_parts(ptr, entries_per_cluster)
+        };
+
+        for entry in dir {
+            if entry.name[0] == 0x00 {
+                // このエントリ以降すべて未使用
+                return;
+            } else if entry.name[0] == 0xe5 {
+                continue;
+            } else if entry.attr == crate::fat::Attribute::LongName {
+                continue;
+            }
+
+            let name = crate::fat::format_name(entry);
+            term.print(&name);
+            term.print("\n");
+        }
+
+        dir_cluster = crate::fat::next_cluster(dir_cluster);
+    }
+}
 pub static TERMINALS: Global<BTreeMap<u64, *mut Terminal>> = Global::new(BTreeMap::new());
 pub struct Terminal {
     task_id: u64,
@@ -323,65 +352,51 @@ impl Terminal {
                 self.print(&s);
             }
         } else if command == "ls" {
-            let bpb = crate::fat::boot_volume_image();
-            let root_dir_entries = unsafe {
-                let ptr = crate::fat::get_sector_by_cluster::<crate::fat::DirectoryEntry>(
-                    bpb.root_cluster as usize,
-                );
-                let count = (bpb.bytes_per_sector as usize
-                    / core::mem::size_of::<crate::fat::DirectoryEntry>())
-                    * bpb.sectors_per_cluster as usize;
-                core::slice::from_raw_parts(ptr, count)
-            };
-
-            let mut base = [0u8; 9];
-            let mut ext = [0u8; 4];
-
-            for entry in root_dir_entries {
-                crate::fat::read_name(entry, &mut base, &mut ext);
-                if base[0] == 0x00 {
-                    // このディレクトリエントリは空いており，これより後ろに有効なディレクトリエントリは存在しない
-                    break;
-                } else if base[0] == 0xe5 {
-                    // このディレクトリは空いており，どんなファイルやディレクトリも表さない。
-                    continue;
-                } else if entry.attr == crate::fat::Attribute::LongName {
-                    // ロングファイル名エントリは飛ばす
-                    continue;
+            match first_arg {
+                None | Some("") => {
+                    let root_cluster = crate::fat::boot_volume_image().root_cluster as usize;
+                    list_all_entries(self, root_cluster);
                 }
-
-                let base_len = base.iter().position(|&c| c == 0).unwrap_or(0);
-                let ext_len = ext.iter().position(|&c| c == 0).unwrap_or(0);
-                let base_str = core::str::from_utf8(&base[..base_len]).unwrap_or("");
-                let ext_str = core::str::from_utf8(&ext[..ext_len]).unwrap_or("");
-
-                if entry.attr == crate::fat::Attribute::VolumeId {
-                    // ボリュームラベルは 8.3 形式ではなく， 11 文字の単一の文字列
-                    let name = entry.name;
-                    let len = name
-                        .iter()
-                        .rposition(|&c| c != b' ' && c != 0)
-                        .map_or(0, |i| i + 1);
-                    let name_str = core::str::from_utf8(&name[..len]).unwrap_or("");
-                    let s = format!("{}\n", name_str);
-                    self.print(&s);
-                } else if !ext_str.is_empty() {
-                    let s = format!("{}.{}\n", base_str, ext_str);
-                    self.print(&s);
-                } else {
-                    let s = format!("{}\n", base_str);
-                    self.print(&s);
-                }
+                Some(arg) => match crate::fat::find_file(arg, 0) {
+                    (None, _) => {
+                        self.print("No such file or directory: ");
+                        self.print(arg);
+                        self.print("\n");
+                    }
+                    (Some(dir), _) if dir.attr == crate::fat::Attribute::Directory => {
+                        list_all_entries(self, dir.first_cluster() as usize);
+                    }
+                    (Some(dir), post_slash) => {
+                        let name = crate::fat::format_name(&dir);
+                        if post_slash {
+                            self.print(&name);
+                            self.print(" is not a directory\n");
+                        } else {
+                            self.print(&name);
+                            self.print("\n");
+                        }
+                    }
+                },
             }
         } else if command == "cat" {
             let file_name = first_arg.unwrap_or("");
-            if let Some(entry) = crate::fat::find_file(file_name, 0) {
-                let file_buf = crate::fat::read_file(&entry);
-                self.draw_cursor(false);
-                for &byte in &file_buf {
-                    self.print_char(byte);
+            match crate::fat::find_file(file_name, 0) {
+                (None, _) => {
+                    self.print(&format!("no such file: {}\n", file_name));
                 }
-                self.draw_cursor(true);
+                (Some(entry), true) if entry.attr != crate::fat::Attribute::Directory => {
+                    let name = crate::fat::format_name(&entry);
+                    self.print(&name);
+                    self.print(" is not a directory\n");
+                }
+                (Some(entry), _) => {
+                    let file_buf = crate::fat::read_file(&entry);
+                    self.draw_cursor(false);
+                    for &byte in &file_buf {
+                        self.print_char(byte);
+                    }
+                    self.draw_cursor(true);
+                }
             }
         } else if command == "noterm" {
             let data = first_arg
@@ -393,17 +408,24 @@ impl Terminal {
                 let _ = tm.wakeup(id, None);
             });
         } else if !command.is_empty() {
-            let file_entry = crate::fat::find_file(command, 0);
-            if let Some(entry) = file_entry {
-                if let Err(err) = self.execute_file(&entry, command, first_arg) {
-                    self.print("failed to exec file: ");
-                    self.print(&format!("{}", err));
+            match crate::fat::find_file(command, 0) {
+                (None, _) => {
+                    self.print("no such command: ");
+                    self.print(command);
                     self.print("\n");
                 }
-            } else {
-                self.print("no such command: ");
-                self.print(command);
-                self.print("\n");
+                (Some(entry), true) if entry.attr != crate::fat::Attribute::Directory => {
+                    let name = crate::fat::format_name(&entry);
+                    self.print(&name);
+                    self.print(" is not a directory\n");
+                }
+                (Some(entry), _) => {
+                    if let Err(err) = self.execute_file(&entry, command, first_arg) {
+                        self.print("failed to exec file: ");
+                        self.print(&format!("{}", err));
+                        self.print("\n");
+                    }
+                }
             }
         }
     }

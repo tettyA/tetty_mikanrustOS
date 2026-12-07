@@ -124,6 +124,24 @@ pub fn read_name(entry: &DirectoryEntry, base: &mut [u8; 9], ext: &mut [u8; 4]) 
     }
 }
 
+/// ディレクトリの名前を，"<base>"，あるいは"<base>.<ext>"形式の文字列にして返す。
+pub fn format_name(entry: &DirectoryEntry) -> alloc::string::String {
+    let mut base = [0u8; 9];
+    let mut ext = [0u8; 4];
+    read_name(entry, &mut base, &mut ext);
+
+    let base_len = base.iter().position(|&c| c == 0).unwrap_or(0);
+    let ext_len = ext.iter().position(|&c| c == 0).unwrap_or(0);
+    let base_str = core::str::from_utf8(&base[..base_len]).unwrap_or("");
+    let ext_str = core::str::from_utf8(&ext[..ext_len]).unwrap_or("");
+
+    if ext_str.is_empty() {
+        alloc::string::String::from(base_str)
+    } else {
+        alloc::format!("{}.{}", base_str, ext_str)
+    }
+}
+
 pub const END_OF_CLUSTER_CHAIN: usize = 0x0fff_ffff;
 
 pub fn bytes_per_cluster() -> usize {
@@ -166,30 +184,58 @@ pub fn name_is_equal(entry: &DirectoryEntry, name: &str) -> bool {
     entry.name == name83
 }
 
-/// 指定されたディレクトリからファイルを探す。
-/// directory_cluster が 0 の場合はルートディレクトリから検索する。
-pub fn find_file(name: &str, mut directory_cluster: usize) -> Option<DirectoryEntry> {
-    if directory_cluster == 0 {
-        directory_cluster = boot_volume_image().root_cluster as usize;
+/// パス文字列を最初の '/' で分割し、
+/// (先頭のパス要素, '/' 以降の残りパス, '/' が含まれていたか) を返す。
+/// `ABC/DEF/GHI` の場合， `("ABC",Some("DEF/GHI"),true)`
+/// `JKL/` -> `("JKL", Some(""),true)`
+fn next_path_element(path: &str) -> (&str, Option<&str>, bool) {
+    match path.split_once('/') {
+        Some((elem, rest)) => (elem, Some(rest), true),
+        None => (path, None, false),
     }
+}
+
+/// 指定されたパスに対応するディレクトリエントリと、末尾（または途中）のスラッシュ有無を返す。
+/// directory_cluster が 0 の場合、または path が '/' で始まる場合はルートディレクトリから検索する。
+pub fn find_file(path: &str, mut directory_cluster: usize) -> (Option<DirectoryEntry>, bool) {
+    let path = if let Some(stripped) = path.strip_prefix('/') {
+        directory_cluster = boot_volume_image().root_cluster as usize;
+        stripped
+    } else {
+        if directory_cluster == 0 {
+            directory_cluster = boot_volume_image().root_cluster as usize
+        }
+        path
+    };
+
+    let (path_elem, next_path, post_slash) = next_path_element(path);
+    let path_last = next_path.is_none_or(|s| s.is_empty());
+
     while directory_cluster != END_OF_CLUSTER_CHAIN {
         let entries = unsafe {
             let ptr = get_sector_by_cluster::<DirectoryEntry>(directory_cluster);
+
             let count = bytes_per_cluster() / core::mem::size_of::<DirectoryEntry>();
 
             core::slice::from_raw_parts(ptr, count)
         };
+
         for entry in entries {
             if entry.name[0] == 0x00 {
-                return None; // 以降に有効なエントリは存在しない
+                return (None, post_slash); // 以降に有効なエントリは存在しない
+            } else if !name_is_equal(entry, path_elem) {
+                continue;
             }
-            if name_is_equal(entry, name) {
-                return Some(*entry);
+            if entry.attr == Attribute::Directory && !path_last {
+                return find_file(next_path.unwrap_or(""), entry.first_cluster() as usize);
+            } else {
+                // entry がディレクトリではないか、パスの末尾に来てしまったので探索をやめる
+                return (Some(*entry), post_slash);
             }
         }
         directory_cluster = next_cluster(directory_cluster);
     }
-    None
+    (None, post_slash)
 }
 
 /// 指定されたディレクトリエントリが指すファイルの内容をすべて読み出して Vec<u8> で返す。
