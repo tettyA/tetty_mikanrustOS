@@ -223,6 +223,7 @@ pub struct Task {
     msgs: VecDeque<Message>,
     level: usize,
     is_running: bool,
+    files: Vec<Option<Box<crate::fat::FileDescriptor>>>,
 }
 
 impl Task {
@@ -235,6 +236,7 @@ impl Task {
             msgs: VecDeque::new(),
             level: DEFAULT_LEVEL,
             is_running: false,
+            files: Vec::new(),
         }
     }
 
@@ -268,6 +270,20 @@ impl Task {
 
     fn context_ptr(&mut self) -> *mut TaskContext {
         &mut self.context
+    }
+
+    /// 空いているファイルディスクリプタ番号を返す。空きがなければ末尾に拡張する
+    fn allocate_fd(&mut self) -> usize {
+        for (i, slot) in self.files.iter().enumerate() {
+            if slot.is_none() {
+                return i;
+            }
+        }
+
+        let fd = self.files.len();
+        self.files.push(None);
+
+        fd
     }
 }
 
@@ -464,7 +480,7 @@ pub fn current_task_os_stack_ptr() -> u64 {
 }
 /// 現在実行中のタスクのコンテキストに保存されている CR3 を取得する
 pub fn current_task_cr3() -> u64 {
-    TASK_MANAGER.with(|tm| {
+    TASK_MANAGER.with(|tm: &mut Option<TaskManager>| {
         let tm = tm.as_mut().unwrap();
         let current_id = tm.current_task_id();
         tm.task_mut(current_id).unwrap().context.cr3
@@ -477,6 +493,33 @@ pub fn set_current_task_cr3(cr3: u64) {
         let current_id = tm.current_task_id();
         tm.task_mut(current_id).unwrap().context.cr3 = cr3;
     });
+}
+
+/// 現在のタスクに FileDescriptor を登録し、割り当てた fd 番号を返す。
+pub fn open_current_task_file(file: crate::fat::FileDescriptor) -> usize {
+    TASK_MANAGER.with(|tm| {
+        let tm = tm.as_mut().unwrap();
+        let current_id = tm.current_task_id();
+        let task = tm.task_mut(current_id).unwrap();
+        let fd = task.allocate_fd();
+        task.files[fd] = Some(Box::new(file));
+
+        fd
+    })
+}
+
+/// 現在のタスクの fd から bufへ読み込み，読み込んだバイト数を返す。
+/// fd が範囲外または未割り当ての場合は，Err(EBADF)を返す。
+pub fn read_current_task_file(fd: usize, buf: &mut [u8]) -> core::result::Result<usize, i32> {
+    TASK_MANAGER.with(|tm| {
+        let tm = tm.as_mut().unwrap();
+        let current_id = tm.current_task_id();
+        let task = tm.task_mut(current_id).unwrap();
+        match task.files.get_mut(fd) {
+            Some(Some(file)) => Ok(file.read(buf)),
+            _ => Err(crate::syscall::errno::EBADF),
+        }
+    })
 }
 pub fn switch_task(current_ctx: *const TaskContext) {
     let next_ctx = TASK_MANAGER.with(|tm| {

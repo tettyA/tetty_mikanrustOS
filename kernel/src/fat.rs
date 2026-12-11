@@ -264,3 +264,59 @@ pub fn read_file(entry: &DirectoryEntry) -> alloc::vec::Vec<u8> {
     file_buf.truncate(offset);
     file_buf
 }
+
+/// 開いたファイルの読み取り一を保持し，少しずつ読み出すための構造体
+pub struct FileDescriptor {
+    fat_entry: DirectoryEntry,
+    rd_off: usize,
+    rd_cluster: usize,
+    rd_cluster_off: usize,
+}
+
+impl FileDescriptor {
+    pub fn new(fat_entry: DirectoryEntry) -> Self {
+        Self {
+            fat_entry,
+            rd_off: 0,
+            rd_cluster: 0,
+            rd_cluster_off: 0,
+        }
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        if self.rd_cluster == 0 {
+            self.rd_cluster = self.fat_entry.first_cluster() as usize;
+        }
+
+        let remain = (self.fat_entry.file_size as usize).saturating_sub(self.rd_off);
+        let len = buf.len().min(remain);
+        let cluster_bytes = bytes_per_cluster();
+
+        let mut total = 0;
+        while total < len {
+            if self.rd_cluster == 0 || self.rd_cluster == END_OF_CLUSTER_CHAIN {
+                break;
+            }
+            let sec = unsafe {
+                let ptr = get_sector_by_cluster::<u8>(self.rd_cluster);
+                core::slice::from_raw_parts(ptr, cluster_bytes)
+            };
+
+            let n = (len - total).min(cluster_bytes - self.rd_cluster_off);
+            buf[total..total + n]
+                .copy_from_slice(&sec[self.rd_cluster_off..self.rd_cluster_off + n]);
+
+            total += n;
+
+            self.rd_cluster_off += n;
+            if self.rd_cluster_off == cluster_bytes {
+                self.rd_cluster = next_cluster(self.rd_cluster);
+                self.rd_cluster_off = 0;
+            }
+        }
+
+        self.rd_off += total;
+
+        total
+    }
+}

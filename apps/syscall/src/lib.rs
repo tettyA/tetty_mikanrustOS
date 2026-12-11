@@ -78,6 +78,9 @@ pub mod app_event {
 pub const TIMER_ONESHOT_REL: u32 = 1;
 pub const TIMER_ONESHOT_ABS: u32 = 0;
 pub const LAYER_NO_REDRAW: u64 = 0x0000_0001_0000_0000;
+pub const O_RDONLY: i32 = 0;
+pub const O_WRONLY: i32 = 1;
+pub const O_RDWR: i32 = 2;
 /// システムコール 0x80000000: ログ文字列出力
 pub fn sys_log_string(level: u64, message: *const u8) -> SyscallResult {
     let mut value: u64;
@@ -374,6 +377,52 @@ pub fn sys_create_timer(mode: u32, timer_value: i32, timeout_ms: u64) -> Syscall
             in("rdi") mode as u64,
             in("rsi") timer_value as u64,
             in("rdx") timeout_ms,
+            out("rcx") _,
+            out("r11") _,
+            lateout("rax") value,
+            lateout("rdx") error,
+            clobber_abi("C"),
+        );
+    }
+    SyscallResult { value, error }
+}
+
+/// システムコール 0x8000000c: ファイルを開く (OpenFile)
+pub fn sys_open_file(path: &str, flags: i32) -> SyscallResult {
+    let mut value: u64;
+    let mut error: i32;
+    let mut buf = [0u8; 1024];
+    let len = path.len().min(1023);
+    buf[..len].copy_from_slice(&path.as_bytes()[..len]);
+    buf[len] = 0;
+
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("eax") 0x8000_000cu32,
+            in("rdi") buf.as_ptr(),
+            in("rsi") flags as u64,
+            out("rcx") _,
+            out("r11") _,
+            lateout("rax") value,
+            lateout("rdx") error,
+            clobber_abi("C"),
+        );
+    }
+    SyscallResult { value, error }
+}
+
+/// システムコール 0x8000000d: ファイルから読み込む (ReadFile)
+pub fn sys_read_file(fd: i32, buf: *mut u8, count: usize) -> SyscallResult {
+    let mut value: u64;
+    let mut error: i32;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("eax") 0x8000_000du32,
+            in("rdi") fd as u64,
+            in("rsi") buf,
+            in("rdx") count as u64,
             out("rcx") _,
             out("r11") _,
             lateout("rax") value,

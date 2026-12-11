@@ -33,10 +33,17 @@ pub struct SyscallResult {
 
 pub mod errno {
     pub const EPERM: i32 = 1;
+    pub const ENOENT: i32 = 2;
     pub const E2BIG: i32 = 7;
     pub const EBADF: i32 = 9;
     pub const EFAULT: i32 = 14; // 不正なポインタ
     pub const EINVAL: i32 = 22;
+}
+pub mod open_flags {
+    pub const O_RDONLY: i32 = 0;
+    pub const O_WRONLY: i32 = 1;
+    pub const O_RDWR: i32 = 2;
+    pub const O_ACCMODE: i32 = 3;
 }
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,9 +650,118 @@ pub extern "C" fn sys_create_timer(
         error: 0,
     }
 }
+
+/// システムコール 0x8000000c: ファイルを開く (OpenFile)
+pub extern "C" fn sys_open_file(
+    path_ptr: u64,
+    flags: u64,
+    _arg3: u64,
+    _arg4: u64,
+    _arg5: u64,
+    _arg6: u64,
+) -> SyscallResult {
+    if (flags as i32 & open_flags::O_ACCMODE) == open_flags::O_WRONLY {
+        return SyscallResult {
+            value: 0,
+            error: errno::EINVAL,
+        };
+    }
+
+    let p = path_ptr as *const u8;
+    if p.is_null() {
+        return SyscallResult {
+            value: 0,
+            error: errno::ENOENT,
+        };
+    }
+
+    let mut len = 0;
+    let path = unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+            if len > 1024 {
+                return SyscallResult {
+                    value: 0,
+                    error: errno::E2BIG,
+                };
+            }
+        }
+        let Ok(s) = core::str::from_utf8(core::slice::from_raw_parts(p, len)) else {
+            return SyscallResult {
+                value: 0,
+                error: errno::ENOENT,
+            };
+        };
+        s
+    };
+
+    let (dir, post_slash) = crate::fat::find_file(path, 0);
+    let Some(entry) = dir else {
+        return SyscallResult {
+            value: 0,
+            error: errno::ENOENT,
+        };
+    };
+    if entry.attr != crate::fat::Attribute::Directory && post_slash {
+        return SyscallResult {
+            value: 0,
+            error: errno::ENOENT,
+        };
+    }
+
+    let fd = crate::task::open_current_task_file(crate::fat::FileDescriptor::new(entry));
+    SyscallResult {
+        value: fd as u64,
+        error: 0,
+    }
+}
+
+/// システムコール 0x8000000d: ファイルから読み込む (ReadFile)
+pub extern "C" fn sys_read_file(
+    fd: u64,
+    buf_ptr: u64,
+    count: u64,
+    _arg4: u64,
+    _arg5: u64,
+    _arg6: u64,
+) -> SyscallResult {
+    let fd = fd as i32;
+    if fd < 0 {
+        return SyscallResult {
+            value: 0,
+            error: errno::EBADF,
+        };
+    }
+
+    let count = count as usize;
+    let buf = if count == 0 {
+        &mut []
+    } else {
+        let p = buf_ptr as *mut u8;
+        if p.is_null() {
+            return SyscallResult {
+                value: 0,
+                error: errno::EFAULT,
+            };
+        }
+        unsafe { core::slice::from_raw_parts_mut(p, count) }
+    };
+
+    match crate::task::read_current_task_file(fd as usize, buf) {
+        Ok(read_bytes) => SyscallResult {
+            value: read_bytes as u64,
+            error: 0,
+        },
+        Err(err) => SyscallResult {
+            value: 0,
+            error: err,
+        },
+    }
+}
+
 /// システムコールの関数ポインタテーブル (本家 syscall_table 相当)
 #[unsafe(no_mangle)]
-pub static SYSCALL_TABLE: [SyscallFn; 12] = [
+pub static SYSCALL_TABLE: [SyscallFn; 14] = [
     sys_log_string,
     sys_put_string,
     sys_exit,
@@ -658,6 +774,8 @@ pub static SYSCALL_TABLE: [SyscallFn; 12] = [
     sys_close_window,
     sys_read_event,
     sys_create_timer,
+    sys_open_file,
+    sys_read_file,
 ];
 #[unsafe(no_mangle)]
 pub extern "C" fn GetCurrentTaskOSStackPointer() -> u64 {
