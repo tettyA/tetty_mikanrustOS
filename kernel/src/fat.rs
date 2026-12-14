@@ -1,4 +1,4 @@
-use crate::global::Global;
+use crate::{file, global::Global};
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -282,8 +282,10 @@ impl FileDescriptor {
             rd_cluster_off: 0,
         }
     }
+}
 
-    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+impl file::FileDescriptor for FileDescriptor {
+    fn read(&mut self, buf: &mut [u8]) -> usize {
         if self.rd_cluster == 0 {
             self.rd_cluster = self.fat_entry.first_cluster() as usize;
         }

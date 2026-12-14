@@ -1,6 +1,9 @@
 use core::arch::global_asm;
 
+use alloc::boxed::Box;
+
 use crate::{
+    fat::FileDescriptor,
     graphics::{PixelDraw, Rectangle, Vector2D, to_color},
     layer::LAYER_MANAGER,
     message,
@@ -660,13 +663,6 @@ pub extern "C" fn sys_open_file(
     _arg5: u64,
     _arg6: u64,
 ) -> SyscallResult {
-    if (flags as i32 & open_flags::O_ACCMODE) == open_flags::O_WRONLY {
-        return SyscallResult {
-            value: 0,
-            error: errno::EINVAL,
-        };
-    }
-
     let p = path_ptr as *const u8;
     if p.is_null() {
         return SyscallResult {
@@ -695,6 +691,17 @@ pub extern "C" fn sys_open_file(
         s
     };
 
+    // 標準入力
+    if path == "@stdin" {
+        return SyscallResult { value: 0, error: 0 };
+    }
+
+    if (flags as i32 & open_flags::O_ACCMODE) == open_flags::O_WRONLY {
+        return SyscallResult {
+            value: 0,
+            error: errno::EINVAL,
+        };
+    }
     let (dir, post_slash) = crate::fat::find_file(path, 0);
     let Some(entry) = dir else {
         return SyscallResult {
@@ -709,7 +716,7 @@ pub extern "C" fn sys_open_file(
         };
     }
 
-    let fd = crate::task::open_current_task_file(crate::fat::FileDescriptor::new(entry));
+    let fd = crate::task::open_current_task_file(Box::new(FileDescriptor::new(entry)));
     SyscallResult {
         value: fd as u64,
         error: 0,

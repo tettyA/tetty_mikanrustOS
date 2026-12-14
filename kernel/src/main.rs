@@ -7,6 +7,7 @@ mod console;
 mod elf;
 mod error;
 mod fat;
+mod file;
 mod font;
 mod frame_buffer;
 mod frame_buffer_config;

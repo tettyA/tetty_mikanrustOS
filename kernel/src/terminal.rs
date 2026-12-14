@@ -9,6 +9,7 @@ use core::cell::RefCell;
 
 use crate::{
     error::Result,
+    file::FileDescriptor,
     font::{write_ascii, write_string},
     global::Global,
     graphics::{Rectangle, Vector2D, fill_rectangle, to_color},
@@ -16,7 +17,7 @@ use crate::{
     loader::{ArgVector, load_elf},
     message::{LayerOperation, Message},
     pci,
-    task::{self, receive_message},
+    task::{self, clear_current_task_files, open_current_task_file, receive_message},
     window::{MARGIN_X, MARGIN_Y, TOP_LEFT_MARGIN, Window, draw_terminal},
 };
 
@@ -448,8 +449,15 @@ impl Terminal {
         let app = load_elf(&file_buf)?;
         let argv = ArgVector::new(command, first_arg);
 
+        let term_ptr = self as *mut Terminal;
+        open_current_task_file(Box::new(TerminalFileDescriptor::new(
+            self.task_id,
+            term_ptr,
+        )));
+
         x86_64::instructions::interrupts::enable();
         let ret = app.call(&argv);
+        clear_current_task_files();
         self.print(&format!("app exist. ret = {}\n", ret));
         Ok(())
     }
@@ -692,6 +700,46 @@ pub extern "C" fn task_terminal(task_id: u64, data: i64, _arg3: u64, _arg4: u64)
                 window_isactive = activate;
             }
             _ => {}
+        }
+    }
+}
+
+pub struct TerminalFileDescriptor {
+    task_id: u64,
+    term: *mut Terminal,
+}
+
+impl TerminalFileDescriptor {
+    pub fn new(task_id: u64, term: *mut Terminal) -> Self {
+        Self { task_id, term }
+    }
+}
+
+impl FileDescriptor for TerminalFileDescriptor {
+    fn read(&mut self, buf: &mut [u8]) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+
+        loop {
+            x86_64::instructions::interrupts::disable();
+            let Some(msg) = receive_message(self.task_id) else {
+                let _ = task::sleep(self.task_id);
+                x86_64::instructions::interrupts::enable();
+                continue;
+            };
+            x86_64::instructions::interrupts::enable();
+
+            if let Message::KeyPush {
+                ascii, press: true, ..
+            } = msg
+            {
+                buf[0] = ascii as u8;
+                unsafe {
+                    (*self.term).print_bytes(&buf[..1]);
+                }
+                return 1;
+            }
         }
     }
 }
