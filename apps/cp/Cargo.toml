@@ -1,0 +1,13 @@
+[package]
+name = "cp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+syscall = { path = "../syscall" }
+
+[[bin]]
+name = "cp"
+path = "main.rs"
+test = false
+bench = false

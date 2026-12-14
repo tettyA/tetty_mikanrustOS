@@ -15,6 +15,10 @@ pub enum KernelError {
     NoSuchTask,
     /// ELF以外の実行不可ファイル
     InvalidFile,
+    /// ファイル作成先がディレクトリである
+    IsDirectory,
+    /// 指定されたエントリが存在しない
+    NoSuchEntry,
 }
 
 /// カーネル内の処理結果。エラー側は常に [`KernelError`]。

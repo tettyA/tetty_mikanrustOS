@@ -275,25 +275,30 @@ impl Terminal {
     }
 
     pub fn print_bytes(&mut self, bytes: &[u8]) {
-        let cursor_before = self.calc_cursor_pos();
-        self.draw_cursor(false);
-        for &c in bytes {
-            self.print_char(c);
-        }
-        self.draw_cursor(true);
-        let Some(window) = &self.window else {
-            return;
-        };
+        let Some((draw_pos, draw_size)) =
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let cursor_before = self.calc_cursor_pos();
+                self.draw_cursor(false);
+                for &c in bytes {
+                    self.print_char(c);
+                }
+                self.draw_cursor(true);
+                let window = self.window.as_ref()?;
 
-        let cursor_after = self.calc_cursor_pos();
-        let draw_pos = Vector2D {
-            x: TOP_LEFT_MARGIN.x as i32,
-            y: cursor_before.y as i32,
-        };
-        let inner_size = window.borrow().inner_size();
-        let draw_size = Vector2D {
-            x: inner_size.x as i32,
-            y: (cursor_after.y as i32 - cursor_before.y as i32) + 16,
+                let cursor_after = self.calc_cursor_pos();
+                let draw_pos = Vector2D {
+                    x: TOP_LEFT_MARGIN.x as i32,
+                    y: cursor_before.y as i32,
+                };
+                let inner_size = window.borrow().inner_size();
+                let draw_size = Vector2D {
+                    x: inner_size.x as i32,
+                    y: (cursor_after.y as i32 - cursor_before.y as i32) + 16,
+                };
+                Some((draw_pos, draw_size))
+            })
+        else {
+            return;
         };
         let area = Rectangle {
             pos_lu: draw_pos,
@@ -323,17 +328,19 @@ impl Terminal {
             }
             self.print("\n");
         } else if command == "clear" {
-            if let Some(window) = &self.window {
-                fill_rectangle(
-                    &window.borrow_mut().inner_writer(),
-                    &Vector2D { x: 4, y: 4 },
-                    &Vector2D {
-                        x: 8 * Self::COLUMNS,
-                        y: 16 * Self::ROWS,
-                    },
-                    &to_color(0),
-                );
-            }
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                if let Some(window) = &self.window {
+                    fill_rectangle(
+                        &window.borrow_mut().inner_writer(),
+                        &Vector2D { x: 4, y: 4 },
+                        &Vector2D {
+                            x: 8 * Self::COLUMNS,
+                            y: 16 * Self::ROWS,
+                        },
+                        &to_color(0),
+                    );
+                }
+            });
             self.cursor.y = 0;
         } else if command == "lspci" {
             for i in 0..pci::num_device() {
@@ -393,11 +400,13 @@ impl Terminal {
                 }
                 (Some(entry), _) => {
                     let file_buf = crate::fat::read_file(&entry);
-                    self.draw_cursor(false);
-                    for &byte in &file_buf {
-                        self.print_char(byte);
-                    }
-                    self.draw_cursor(true);
+                    x86_64::instructions::interrupts::without_interrupts(|| {
+                        self.draw_cursor(false);
+                        for &byte in &file_buf {
+                            self.print_char(byte);
+                        }
+                        self.draw_cursor(true);
+                    });
                 }
             }
         } else if command == "noterm" {
@@ -521,15 +530,17 @@ impl Terminal {
         draw_area
     }
     pub fn input_key(&mut self, _modifier: u8, _keycode: u8, ascii: char) -> Rectangle<i32> {
-        self.draw_cursor(false);
+        let mut draw_area = x86_64::instructions::interrupts::without_interrupts(|| {
+            self.draw_cursor(false);
 
-        let mut draw_area = Rectangle {
-            pos_lu: Vector2D {
-                x: self.calc_cursor_pos().x as i32,
-                y: self.calc_cursor_pos().y as i32,
-            },
-            size: Vector2D { x: 8 * 2, y: 16 },
-        };
+            Rectangle {
+                pos_lu: Vector2D {
+                    x: self.calc_cursor_pos().x as i32,
+                    y: self.calc_cursor_pos().y as i32,
+                },
+                size: Vector2D { x: 8 * 2, y: 16 },
+            }
+        });
 
         if ascii == '\n' {
             self.line_buf[self.linebuf_index..].fill(0); // 最後を0埋め
@@ -539,62 +550,73 @@ impl Terminal {
             }
             self.cmd_history_index = -1;
 
-            self.newline();
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                self.newline();
+            });
             self.execute_line();
             self.print(">");
-            if let Some(window) = &self.window {
-                draw_area.pos_lu = Vector2D {
-                    x: TOP_LEFT_MARGIN.x as i32,
-                    y: TOP_LEFT_MARGIN.y as i32,
-                };
-                let inner_size = window.borrow().inner_size();
-                draw_area.size = Vector2D {
-                    x: inner_size.x as i32,
-                    y: inner_size.y as i32,
-                };
-            }
-        } else if ascii == '\x08' {
-            // Backspace
-            if self.cursor.x > 0 {
-                self.cursor.x -= 1;
+            x86_64::instructions::interrupts::without_interrupts(|| {
                 if let Some(window) = &self.window {
-                    fill_rectangle(
-                        &window.borrow_mut().writer(),
-                        &self.calc_cursor_pos(),
-                        &Vector2D { x: 8, y: 16 },
-                        &to_color(0),
-                    );
+                    draw_area.pos_lu = Vector2D {
+                        x: TOP_LEFT_MARGIN.x as i32,
+                        y: TOP_LEFT_MARGIN.y as i32,
+                    };
+                    let inner_size = window.borrow().inner_size();
+                    draw_area.size = Vector2D {
+                        x: inner_size.x as i32,
+                        y: inner_size.y as i32,
+                    };
                 }
-                draw_area.pos_lu = Vector2D {
-                    x: self.calc_cursor_pos().x as i32,
-                    y: self.calc_cursor_pos().y as i32,
-                };
-                if self.linebuf_index > 0 {
-                    self.linebuf_index -= 1;
+            });
+        } else {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                if ascii == '\x08' {
+                    // Backspace
+                    if self.cursor.x > 0 {
+                        self.cursor.x -= 1;
+                        if let Some(window) = &self.window {
+                            fill_rectangle(
+                                &window.borrow_mut().writer(),
+                                &self.calc_cursor_pos(),
+                                &Vector2D { x: 8, y: 16 },
+                                &to_color(0),
+                            );
+                        }
+                        draw_area.pos_lu = Vector2D {
+                            x: self.calc_cursor_pos().x as i32,
+                            y: self.calc_cursor_pos().y as i32,
+                        };
+                        if self.linebuf_index > 0 {
+                            self.linebuf_index -= 1;
+                        }
+                    }
+                } else if _keycode == 0x51 {
+                    draw_area = self.history_updown(-1);
+                } else if _keycode == 0x52 {
+                    draw_area = self.history_updown(1);
+                } else if ascii != '\0' {
+                    if self.cursor.x < Self::COLUMNS - 1 && self.linebuf_index < Self::LINE_MAX - 1
+                    {
+                        self.line_buf[self.linebuf_index] = ascii as u8;
+                        self.linebuf_index += 1;
+                        let pos = self.calc_cursor_pos();
+                        if let Some(window) = &self.window {
+                            write_ascii(
+                                &window.borrow_mut().writer(),
+                                pos.x,
+                                pos.y,
+                                ascii as u8,
+                                &to_color(0xffffff),
+                            );
+                        }
+                        self.cursor.x += 1;
+                    }
                 }
-            }
-        } else if _keycode == 0x51 {
-            draw_area = self.history_updown(-1);
-        } else if _keycode == 0x52 {
-            draw_area = self.history_updown(1);
-        } else if ascii != '\0' {
-            if self.cursor.x < Self::COLUMNS - 1 && self.linebuf_index < Self::LINE_MAX - 1 {
-                self.line_buf[self.linebuf_index] = ascii as u8;
-                self.linebuf_index += 1;
-                let pos = self.calc_cursor_pos();
-                if let Some(window) = &self.window {
-                    write_ascii(
-                        &window.borrow_mut().writer(),
-                        pos.x,
-                        pos.y,
-                        ascii as u8,
-                        &to_color(0xffffff),
-                    );
-                }
-                self.cursor.x += 1;
-            }
+            });
         }
-        self.draw_cursor(true);
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            self.draw_cursor(true);
+        });
         draw_area
     }
 }

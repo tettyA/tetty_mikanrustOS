@@ -81,6 +81,7 @@ pub const LAYER_NO_REDRAW: u64 = 0x0000_0001_0000_0000;
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
 pub const O_RDWR: i32 = 2;
+pub const O_CREAT: i32 = 0x0200;
 /// システムコール 0x80000000: ログ文字列出力
 pub fn sys_log_string(level: u64, message: *const u8) -> SyscallResult {
     let mut value: u64;

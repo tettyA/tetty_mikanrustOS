@@ -98,6 +98,11 @@ pub fn get_sector_by_cluster<T>(cluster: usize) -> *const T {
     get_cluster_addr(cluster) as *const T
 }
 
+/// 指定されたクラスタの先頭セクタへの可変ポインタを返す。
+pub fn get_sector_by_cluster_mut<T>(cluster: usize) -> *mut T {
+    get_cluster_addr(cluster) as *mut T
+}
+
 /// ディレクトリエントリの短名を基本名(8byte)と拡張子(3byte)に分割して取得する。
 /// パディングされた空白文字は 0 に置き換えられる。
 pub fn read_name(entry: &DirectoryEntry, base: &mut [u8; 9], ext: &mut [u8; 4]) {
@@ -149,15 +154,23 @@ pub fn bytes_per_cluster() -> usize {
     bpb.bytes_per_sector as usize * bpb.sectors_per_cluster as usize
 }
 
+// クラスタチェーン末尾判定
+pub fn is_end_of_clusterchain(cluster: usize) -> bool {
+    cluster >= 0x0fff_fff8
+}
+
+// FAT 先頭アドレス取得を切り出し
+pub fn get_fat() -> *mut u32 {
+    let bpb = boot_volume_image();
+    let fat_offset = bpb.reserved_sector_count as usize * bpb.bytes_per_sector as usize;
+    (get_volume_image_addr() + fat_offset) as *mut u32
+}
+
 /// 指定されたクラスタの次のクラスタ番号を返す
 /// 次のクラスタが存在しない場合は，END_OF_CLUSTER_CHAINを返す
 pub fn next_cluster(cluster: usize) -> usize {
-    let bpb = boot_volume_image();
-    let fat_offset = bpb.reserved_sector_count as usize * bpb.bytes_per_sector as usize;
-    let fat_addr = get_volume_image_addr() + fat_offset;
-    let fat = fat_addr as *const u32;
-    let next = unsafe { fat.add(cluster).read_unaligned() };
-    if next >= 0x0ffff_fff8 {
+    let next = unsafe { get_fat().add(cluster).read_unaligned() };
+    if is_end_of_clusterchain(next as usize) {
         END_OF_CLUSTER_CHAIN
     } else {
         next as usize
@@ -263,6 +276,106 @@ pub fn read_file(entry: &DirectoryEntry) -> alloc::vec::Vec<u8> {
     }
     file_buf.truncate(offset);
     file_buf
+}
+
+/// 指定したクラスタ数だけクラスタチェーンを伸ばし、最後尾のクラスタ番号を返す。
+pub fn extend_cluster(mut eoc_cluster: usize, n: usize) -> usize {
+    let fat = get_fat();
+    unsafe {
+        while !is_end_of_clusterchain(fat.add(eoc_cluster).read_unaligned() as usize) {
+            eoc_cluster = fat.add(eoc_cluster).read_unaligned() as usize;
+        }
+
+        let mut num_allocated = 0;
+        let mut current = eoc_cluster;
+        let mut candidate = 2usize;
+
+        while num_allocated < n {
+            if core::hint::black_box(fat.add(candidate).read_unaligned() == 0) {
+                fat.add(current).write_unaligned(candidate as u32);
+                current = candidate;
+                num_allocated += 1;
+            }
+            candidate += 1;
+        }
+        fat.add(current)
+            .write_unaligned(END_OF_CLUSTER_CHAIN as u32);
+        current
+    }
+}
+
+/// 指定したディレクトリの空きエントリを 1 つ返す。
+/// 満杯ならクラスタを 1 つ伸長してゼロ初期化した先頭エントリを返す。
+pub fn allocate_entry(mut dir_cluster: usize) -> *mut DirectoryEntry {
+    let entries_per_cluster = bytes_per_cluster() / core::mem::size_of::<DirectoryEntry>();
+    loop {
+        let dir = unsafe {
+            let ptr = get_sector_by_cluster_mut::<DirectoryEntry>(dir_cluster);
+            core::slice::from_raw_parts_mut(ptr, entries_per_cluster)
+        };
+        for entry in dir.iter_mut() {
+            if entry.name[0] == 0 || entry.name[0] == 0xe5 {
+                return entry as *mut DirectoryEntry;
+            }
+        }
+        let next = next_cluster(dir_cluster);
+        if next == END_OF_CLUSTER_CHAIN {
+            break;
+        }
+        dir_cluster = next;
+    }
+
+    dir_cluster = extend_cluster(dir_cluster, 1);
+    let dir = get_sector_by_cluster_mut::<DirectoryEntry>(dir_cluster);
+    unsafe {
+        core::ptr::write_bytes(dir as *mut u8, 0, bytes_per_cluster());
+    }
+    dir
+}
+
+/// ディレクトリエントリに 8.3 短ファイル名をセットする。
+pub fn set_file_name(entry: &mut DirectoryEntry, name: &str) {
+    entry.name.fill(b' ');
+    let (base, ext) = match name.rsplit_once('.') {
+        Some((b, e)) => (b.as_bytes(), e.as_bytes()),
+        None => (name.as_bytes(), b"".as_slice()),
+    };
+    for (dst, &src) in entry.name[..8].iter_mut().zip(base.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    for (dst, &src) in entry.name[8..11].iter_mut().zip(ext.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+}
+
+/// 指定されたパスに新規ファイルエントリを作成する。
+pub fn create_file(path: &str) -> crate::error::Result<*mut DirectoryEntry> {
+    let mut parent_dir_cluster = boot_volume_image().root_cluster as usize;
+    let mut filename = path;
+
+    if let Some((parent_dir_name, rest)) = path.rsplit_once('/') {
+        if rest.is_empty() {
+            return Err(crate::error::KernelError::IsDirectory);
+        }
+        filename = rest;
+
+        if !parent_dir_name.is_empty() {
+            let (Some(parent_dir), _) = find_file(parent_dir_name, 0) else {
+                return Err(crate::error::KernelError::NoSuchEntry);
+            };
+            parent_dir_cluster = parent_dir.first_cluster() as usize;
+        }
+    }
+
+    let dir_ptr = allocate_entry(parent_dir_cluster);
+    if dir_ptr.is_null() {
+        return Err(crate::error::KernelError::NoEnoughMemory);
+    }
+    let dir = unsafe { &mut *dir_ptr };
+    set_file_name(dir, filename);
+    dir.attr = Attribute::Archive;
+    dir.file_size = 0;
+    Ok(dir_ptr)
 }
 
 /// 開いたファイルの読み取り一を保持し，少しずつ読み出すための構造体

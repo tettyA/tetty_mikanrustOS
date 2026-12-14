@@ -572,8 +572,9 @@ fn kernel_main_new_stack(
 
 // This function is called on panic.
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
     x86_64::instructions::interrupts::disable();
+    printk!("PANIC: {}\n", info);
     loop {
         unsafe {
             asm!("Hlt");

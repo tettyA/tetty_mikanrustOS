@@ -40,13 +40,16 @@ pub mod errno {
     pub const E2BIG: i32 = 7;
     pub const EBADF: i32 = 9;
     pub const EFAULT: i32 = 14; // 不正なポインタ
+    pub const EISDIR: i32 = 21;
     pub const EINVAL: i32 = 22;
+    pub const ENOSPC: i32 = 28;
 }
 pub mod open_flags {
     pub const O_RDONLY: i32 = 0;
     pub const O_WRONLY: i32 = 1;
     pub const O_RDWR: i32 = 2;
     pub const O_ACCMODE: i32 = 3;
+    pub const O_CREAT: i32 = 0x200;
 }
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,6 +657,18 @@ pub extern "C" fn sys_create_timer(
     }
 }
 
+fn create_file_for_syscall(
+    path: &str,
+) -> core::result::Result<*mut crate::fat::DirectoryEntry, i32> {
+    match crate::fat::create_file(path) {
+        Ok(file) => Ok(file),
+        Err(crate::error::KernelError::IsDirectory) => Err(errno::EISDIR),
+        Err(crate::error::KernelError::NoSuchEntry) => Err(errno::ENOENT),
+        Err(crate::error::KernelError::NoEnoughMemory) => Err(errno::ENOSPC),
+        Err(_) => Err(errno::EPERM),
+    }
+}
+
 /// システムコール 0x8000000c: ファイルを開く (OpenFile)
 pub extern "C" fn sys_open_file(
     path_ptr: u64,
@@ -696,25 +711,37 @@ pub extern "C" fn sys_open_file(
         return SyscallResult { value: 0, error: 0 };
     }
 
-    if (flags as i32 & open_flags::O_ACCMODE) == open_flags::O_WRONLY {
-        return SyscallResult {
-            value: 0,
-            error: errno::EINVAL,
-        };
-    }
     let (dir, post_slash) = crate::fat::find_file(path, 0);
-    let Some(entry) = dir else {
-        return SyscallResult {
-            value: 0,
-            error: errno::ENOENT,
-        };
+
+    // ファイルが存在せず O_CREATが指定されている場合は新規作成する
+    let entry = match dir {
+        Some(entry) => {
+            if entry.attr != crate::fat::Attribute::Directory && post_slash {
+                return SyscallResult {
+                    value: 0,
+                    error: errno::ENOENT,
+                };
+            }
+            entry
+        }
+        None => {
+            if (flags as i32 & open_flags::O_CREAT) == 0 {
+                return SyscallResult {
+                    value: 0,
+                    error: errno::ENOENT,
+                };
+            }
+            match create_file_for_syscall(path) {
+                Ok(new_file) => unsafe { *new_file },
+                Err(err) => {
+                    return SyscallResult {
+                        value: 0,
+                        error: err,
+                    };
+                }
+            }
+        }
     };
-    if entry.attr != crate::fat::Attribute::Directory && post_slash {
-        return SyscallResult {
-            value: 0,
-            error: errno::ENOENT,
-        };
-    }
 
     let fd = crate::task::open_current_task_file(Box::new(FileDescriptor::new(entry)));
     SyscallResult {
