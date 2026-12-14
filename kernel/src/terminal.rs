@@ -13,6 +13,7 @@ use crate::{
     font::{write_ascii, write_string},
     global::Global,
     graphics::{Rectangle, Vector2D, fill_rectangle, to_color},
+    keyboard::modifier,
     layer::LAYER_MANAGER,
     loader::{ArgVector, load_elf},
     message::{LayerOperation, Message},
@@ -730,16 +731,34 @@ impl FileDescriptor for TerminalFileDescriptor {
             };
             x86_64::instructions::interrupts::enable();
 
-            if let Message::KeyPush {
-                ascii, press: true, ..
+            let Message::KeyPush {
+                keycode,
+                modifier: mod_bits,
+                ascii,
+                press: true,
             } = msg
-            {
-                buf[0] = ascii as u8;
+            else {
+                continue;
+            };
+
+            // 修飾(Ctrl)が押されているかどうか?
+            if (mod_bits & (modifier::CONTROL | modifier::RCONTROL)) != 0 {
+                let s = [b'^', (ascii as u8).to_ascii_uppercase()];
+
                 unsafe {
-                    (*self.term).print_bytes(&buf[..1]);
+                    (*self.term).print_bytes(&s);
                 }
-                return 1;
+                if keycode == 7 {
+                    return 0; // Ctrl + D で終了
+                }
+                continue;
             }
+            buf[0] = ascii as u8;
+
+            unsafe {
+                (*self.term).print_bytes(&buf[..1]);
+            }
+            return 1;
         }
     }
 }

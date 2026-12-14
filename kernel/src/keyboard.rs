@@ -55,7 +55,7 @@ const KEYCODE_MAP_SHIFTED: [char; 256] = {
 };
 
 /// USB HID の修飾キーのビット (`modifier` 引数)。
-mod modifier {
+pub mod modifier {
     #![allow(
         dead_code,
         reason = "HID 仕様で決まるビット表。現在使うのは SHIFT / RSHIFT のみ"
