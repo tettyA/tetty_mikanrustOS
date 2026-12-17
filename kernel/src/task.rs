@@ -225,6 +225,8 @@ pub struct Task {
     level: usize,
     is_running: bool,
     files: Vec<Option<Box<dyn FileDescriptor>>>,
+    dpaging_begin: u64, // デマンドページングで割り当てを許可する仮想アドレス範囲
+    dpaging_end: u64,
 }
 
 impl Task {
@@ -238,6 +240,8 @@ impl Task {
             level: DEFAULT_LEVEL,
             is_running: false,
             files: Vec::new(),
+            dpaging_begin: 0,
+            dpaging_end: 0,
         }
     }
 
@@ -496,6 +500,42 @@ pub fn set_current_task_cr3(cr3: u64) {
     });
 }
 
+// 現在実行中のタスクのデマンドページング範囲を取得する
+pub fn curent_task_dpaging_range() -> (u64, u64) {
+    TASK_MANAGER.with(|tm| {
+        let tm = tm.as_mut().unwrap();
+        let current_id = tm.current_task_id();
+        let task = tm.task_mut(current_id).unwrap();
+        (task.dpaging_begin, task.dpaging_end)
+    })
+}
+
+// 現在実行中のタスクのデマンドページング範囲を設定する
+pub fn set_current_task_dpaging_range(begin: u64, end: u64) {
+    TASK_MANAGER.with(|tm| {
+        let tm = tm.as_mut().unwrap();
+        let current_id = tm.current_task_id();
+        let task = tm.task_mut(current_id).unwrap();
+        task.dpaging_begin = begin;
+        task.dpaging_end = end;
+    });
+}
+
+/// デマンドページング範囲の末尾を num_pages ページ分だけ広げ、拡張前の末尾アドレスを返す
+/// まだ物理ページを割り当てず，予約範囲の末尾(`dpaging_end`)だけを進めて，新しく使えるようになった領域の先頭アドレス(=元の`dpaging_end`)を返す。
+pub fn extend_current_task_dpaging(num_pages: usize) -> Option<u64> {
+    TASK_MANAGER.with(|tm| {
+        let tm = tm.as_mut().unwrap();
+        let current_id = tm.current_task_id();
+        let task = tm.task_mut(current_id).unwrap();
+
+        let dp_end = task.dpaging_end;
+        let bytes = (num_pages as u64).checked_mul(4096)?;
+        let new_end = dp_end.checked_add(bytes)?;
+        task.dpaging_end = new_end;
+        Some(dp_end)
+    })
+}
 /// 現在のタスクに FileDescriptor を登録し、割り当てた fd 番号を返す。
 pub fn open_current_task_file(file: Box<dyn FileDescriptor>) -> usize {
     TASK_MANAGER.with(|tm| {

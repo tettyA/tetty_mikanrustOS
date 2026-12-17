@@ -433,3 +433,23 @@ pub fn sys_read_file(fd: i32, buf: *mut u8, count: usize) -> SyscallResult {
     }
     SyscallResult { value, error }
 }
+
+// システムコール 0x8000000e: デマンドページング領域の要求 (DemandPages)
+pub fn sys_demand_pages(num_pages: usize, flags: i32) -> SyscallResult {
+    let mut value: u64;
+    let mut error: i32;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("eax") 0x8000_000eu32,
+            in("rdi") num_pages as u64,
+            in("rsi") flags as u64,
+            out("rcx") _,
+            out("r11") _,
+            lateout("rax") value,
+            lateout("rdx") error,
+            clobber_abi("C"),
+        );
+    }
+    SyscallResult { value, error }
+}

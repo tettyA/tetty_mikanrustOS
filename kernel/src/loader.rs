@@ -23,6 +23,8 @@ pub struct LoadedApp {
     entry: u64,
     /// 最初の LOAD セグメントの仮想アドレス (解放するページ構造の PML4 エントリを決める)
     first_addr: LinearAddress4Level,
+    /// 全LOADセグメントの末尾アドレス(p_vaddr+p_memsz)の最大値
+    last_addr: u64,
 }
 
 impl Drop for LoadedApp {
@@ -60,6 +62,9 @@ impl LoadedApp {
             )
         }
     }
+    pub fn last_addr(&self) -> u64 {
+        self.last_addr
+    }
 }
 
 /// ELF ファイルの LOAD セグメントを、リンク時に指定された仮想アドレスへ配置する。
@@ -78,12 +83,14 @@ pub fn load_elf(file: &[u8]) -> Result<LoadedApp> {
     }
 
     // ガードを先に作る。以降 `?` で抜けても Drop が走り、確保済みのページマップを解放する。
-    let app = LoadedApp {
+    let mut app = LoadedApp {
         entry: ehdr.e_entry,
         first_addr: LinearAddress4Level::new(first_addr),
+        last_addr: 0,
     };
     for segment in elf::load_segments(file, &ehdr) {
-        copy_load_segment(file, &segment)?;
+        let seg_end = copy_load_segment(file, &segment)?;
+        app.last_addr = app.last_addr.max(seg_end);
     }
     setup_page_maps(LinearAddress4Level::new(APP_STACK_PAGE_ADDR), 1)?;
     setup_page_maps(LinearAddress4Level::new(APP_ARGS_PAGE_ADDR), 1)?;
@@ -92,7 +99,7 @@ pub fn load_elf(file: &[u8]) -> Result<LoadedApp> {
 }
 
 /// LOAD セグメント 1 つ分のページを用意し、内容をコピーして残りをゼロ埋めする。
-fn copy_load_segment(file: &[u8], segment: &Elf64Phdr) -> Result<()> {
+fn copy_load_segment(file: &[u8], segment: &Elf64Phdr) -> Result<u64> {
     if segment.p_vaddr < APP_BASE || segment.p_filesz > segment.p_memsz {
         return Err(KernelError::InvalidFormat);
     }
@@ -118,7 +125,7 @@ fn copy_load_segment(file: &[u8], segment: &Elf64Phdr) -> Result<()> {
             (segment.p_memsz - segment.p_filesz) as usize,
         );
     }
-    Ok(())
+    Ok(end)
 }
 
 /// アプリに渡す `argv`。各引数は NUL 終端の文字列として保持する。

@@ -167,6 +167,11 @@ extern "x86-interrupt" fn int_handler_pf(
     frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
+    // ページフォルトの原因アドレスを取得し、デマンドページングの範囲内なら割り当てて復帰
+    let cr2 = crate::paging::read_cr2();
+    if crate::paging::handle_page_fault(error_code.bits(), cr2).is_ok() {
+        return;
+    }
     kill_app(&frame);
     with_screen_writer(|writer| {
         print_frame(writer, &frame, "#PF");

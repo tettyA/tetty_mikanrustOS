@@ -11,7 +11,10 @@ use crate::{
     loader::{ArgVector, load_elf},
     message::{LayerOperation, Message},
     pci,
-    task::{self, clear_current_task_files, open_current_task_file, receive_message},
+    task::{
+        self, clear_current_task_files, open_current_task_file, receive_message,
+        set_current_task_dpaging_range,
+    },
     window::{MARGIN_X, MARGIN_Y, TOP_LEFT_MARGIN, Window, draw_terminal},
 };
 
@@ -461,8 +464,13 @@ impl Terminal {
             )));
         }
 
+        // ELF末尾を切り上げた次の4KiBページ境界をデマンドページングの開始位置に設定
+        let elf_next_page = (app.last_addr() + 4095) & 0xffff_ffff_ffff_f000;
+        set_current_task_dpaging_range(elf_next_page, elf_next_page);
+
         x86_64::instructions::interrupts::enable();
         let ret = app.call(&argv);
+        set_current_task_dpaging_range(0, 0); // アプリ終了後は範囲をリセットしておく
         clear_current_task_files();
         self.print(&format!("app exist. ret = {}\n", ret));
         Ok(())

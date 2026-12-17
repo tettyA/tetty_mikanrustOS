@@ -808,9 +808,29 @@ pub extern "C" fn sys_read_file(
     }
 }
 
+// システムコール 0x8000000e: デマンドページング領域を拡張する (DemandPages)
+pub extern "C" fn sys_demand_pages(
+    num_pages: u64,
+    _flags: u64,
+    _arg3: u64,
+    _arg4: u64,
+    _arg5: u64,
+    _arg6: u64,
+) -> SyscallResult {
+    match crate::task::extend_current_task_dpaging(num_pages as usize) {
+        Some(dp_end) => SyscallResult {
+            value: dp_end,
+            error: 0,
+        },
+        None => SyscallResult {
+            value: 0,
+            error: errno::EINVAL,
+        },
+    }
+}
 /// システムコールの関数ポインタテーブル (本家 syscall_table 相当)
 #[unsafe(no_mangle)]
-pub static SYSCALL_TABLE: [SyscallFn; 14] = [
+pub static SYSCALL_TABLE: [SyscallFn; 15] = [
     sys_log_string,
     sys_put_string,
     sys_exit,
@@ -825,6 +845,7 @@ pub static SYSCALL_TABLE: [SyscallFn; 14] = [
     sys_create_timer,
     sys_open_file,
     sys_read_file,
+    sys_demand_pages,
 ];
 #[unsafe(no_mangle)]
 pub extern "C" fn GetCurrentTaskOSStackPointer() -> u64 {

@@ -1,5 +1,5 @@
 use crate::{
-    error::Result,
+    error::{KernelError, Result},
     global::Global,
     memory_manager::{self, BYTES_PER_FRAME, FrameID, MEMORY_MANAGER},
 };
@@ -320,4 +320,26 @@ pub fn clean_page_maps(addr: LinearAddress4Level) -> Result<()> {
         id: pdp_addr / memory_manager::BYTES_PER_FRAME,
     };
     MEMORY_MANAGER.with(|mm| mm.free(pdp_frame, 1))
+}
+
+/// CR2 レジスタからページフォルトの原因アドレスを取得する
+pub fn read_cr2() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!("mov {}, cr2",out(reg) value,options(nomem,nostack,preserves_flags));
+    }
+    value
+}
+
+/// ページフォルトを解決できれば Ok(())、不正アクセスなら Err を返す
+pub fn handle_page_fault(error_code: u64, causal_addr: u64) -> Result<()> {
+    if (error_code & 1) != 0 {
+        // P=1: すでにマップ済みのページへの権限違反（書き込み禁止など）
+        return Err(KernelError::AlreadyAllocated);
+    }
+    let (dpaging_begin, dpaging_end) = crate::task::curent_task_dpaging_range();
+    if causal_addr < dpaging_begin || dpaging_end <= causal_addr {
+        return Err(KernelError::IndexOutOfRange);
+    }
+    setup_page_maps(LinearAddress4Level::new(causal_addr), 1)
 }
