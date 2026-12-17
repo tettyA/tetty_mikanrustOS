@@ -519,9 +519,11 @@ pub fn clear_current_task_files() {
     });
 }
 
-/// 現在のタスクの fd から bufへ読み込み，読み込んだバイト数を返す。
-/// fd が範囲外または未割り当ての場合は，Err(EBADF)を返す。
-pub fn read_current_task_file(fd: usize, buf: &mut [u8]) -> core::result::Result<usize, i32> {
+// fd の FileDescriptor を一時的に取り出して TASK_MANAGER ロック外で処理を実行する共通ヘルパ
+fn with_current_task_file<R>(
+    fd: usize,
+    f: impl FnOnce(&mut dyn FileDescriptor) -> R,
+) -> core::result::Result<R, i32> {
     let mut file = TASK_MANAGER.with(|tm| {
         let tm = tm.as_mut().unwrap();
         let current_id = tm.current_task_id();
@@ -532,7 +534,7 @@ pub fn read_current_task_file(fd: usize, buf: &mut [u8]) -> core::result::Result
             .ok_or(crate::syscall::errno::EBADF)
     })?;
 
-    let read_bytes = file.read(buf);
+    let res = f(&mut *file);
 
     TASK_MANAGER.with(|tm| {
         let tm = tm.as_mut().unwrap();
@@ -543,7 +545,18 @@ pub fn read_current_task_file(fd: usize, buf: &mut [u8]) -> core::result::Result
         }
     });
 
-    Ok(read_bytes)
+    Ok(res)
+}
+
+/// 現在のタスクの fd から bufへ読み込み，読み込んだバイト数を返す。
+/// fd が範囲外または未割り当ての場合は，Err(EBADF)を返す。
+pub fn read_current_task_file(fd: usize, buf: &mut [u8]) -> core::result::Result<usize, i32> {
+    with_current_task_file(fd, |file| file.read(buf))
+}
+/// 現在のタスクの fd へ buf を書き込み，書き込んだバイト数を返す。
+/// fd が範囲外または未割り当ての場合は，Err(EBADF)を返す。
+pub fn write_current_task_file(fd: usize, buf: &[u8]) -> core::result::Result<usize, i32> {
+    with_current_task_file(fd, |file| file.write(buf))
 }
 pub fn switch_task(current_ctx: *const TaskContext) {
     let next_ctx = TASK_MANAGER.with(|tm| {

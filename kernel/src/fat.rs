@@ -221,16 +221,37 @@ pub fn find_file(path: &str, mut directory_cluster: usize) -> (Option<DirectoryE
         path
     };
 
+    let (ptr, post_slash) = find_file_mut(path, directory_cluster);
+    (ptr.map(|p| unsafe { *p }), post_slash)
+}
+
+/// 指定されたパスに対応するディレクトリエントリと、末尾（または途中）のスラッシュ有無を返す。
+/// directory_cluster が 0 の場合、または path が '/' で始まる場合はルートディレクトリから検索する。
+/// ディレクトリエントリへの可変ポインタを返す
+pub fn find_file_mut(
+    path: &str,
+    mut directory_cluster: usize,
+) -> (Option<*mut DirectoryEntry>, bool) {
+    let path = if let Some(stripped) = path.strip_prefix('/') {
+        directory_cluster = boot_volume_image().root_cluster as usize;
+        stripped
+    } else {
+        if directory_cluster == 0 {
+            directory_cluster = boot_volume_image().root_cluster as usize
+        }
+        path
+    };
+
     let (path_elem, next_path, post_slash) = next_path_element(path);
     let path_last = next_path.is_none_or(|s| s.is_empty());
 
     while directory_cluster != END_OF_CLUSTER_CHAIN {
         let entries = unsafe {
-            let ptr = get_sector_by_cluster::<DirectoryEntry>(directory_cluster);
+            let ptr = get_sector_by_cluster_mut::<DirectoryEntry>(directory_cluster);
 
             let count = bytes_per_cluster() / core::mem::size_of::<DirectoryEntry>();
 
-            core::slice::from_raw_parts(ptr, count)
+            core::slice::from_raw_parts_mut(ptr, count)
         };
 
         for entry in entries {
@@ -240,10 +261,10 @@ pub fn find_file(path: &str, mut directory_cluster: usize) -> (Option<DirectoryE
                 continue;
             }
             if entry.attr == Attribute::Directory && !path_last {
-                return find_file(next_path.unwrap_or(""), entry.first_cluster() as usize);
+                return find_file_mut(next_path.unwrap_or(""), entry.first_cluster() as usize);
             } else {
                 // entry がディレクトリではないか、パスの末尾に来てしまったので探索をやめる
-                return (Some(*entry), post_slash);
+                return (Some(entry as *mut DirectoryEntry), post_slash);
             }
         }
         directory_cluster = next_cluster(directory_cluster);
@@ -378,32 +399,60 @@ pub fn create_file(path: &str) -> crate::error::Result<*mut DirectoryEntry> {
     Ok(dir_ptr)
 }
 
+/// 指定した数の空きクラスタからなるチェーンを構築して，先頭クラスタ番号を返す
+pub fn allocate_cluster_chain(n: usize) -> usize {
+    let fat = get_fat();
+    let mut first_cluster = 2usize;
+    unsafe {
+        loop {
+            if core::hint::black_box(fat.add(first_cluster).read_unaligned()) == 0 {
+                fat.add(first_cluster)
+                    .write_unaligned(END_OF_CLUSTER_CHAIN as u32);
+                break;
+            }
+            first_cluster += 1;
+        }
+    }
+
+    if n > 1 {
+        extend_cluster(first_cluster, n - 1);
+    }
+    first_cluster
+}
+
 /// 開いたファイルの読み取り一を保持し，少しずつ読み出すための構造体
 pub struct FileDescriptor {
-    fat_entry: DirectoryEntry,
+    fat_entry: *mut DirectoryEntry,
     rd_off: usize,
     rd_cluster: usize,
     rd_cluster_off: usize,
+    wr_off: usize,
+    wr_cluster: usize,
+    wr_cluster_off: usize,
 }
 
 impl FileDescriptor {
-    pub fn new(fat_entry: DirectoryEntry) -> Self {
+    pub fn new(fat_entry: *mut DirectoryEntry) -> Self {
         Self {
             fat_entry,
             rd_off: 0,
             rd_cluster: 0,
             rd_cluster_off: 0,
+            wr_off: 0,
+            wr_cluster: 0,
+            wr_cluster_off: 0,
         }
     }
 }
 
 impl file::FileDescriptor for FileDescriptor {
     fn read(&mut self, buf: &mut [u8]) -> usize {
+        let entry = unsafe { &*self.fat_entry };
         if self.rd_cluster == 0 {
-            self.rd_cluster = self.fat_entry.first_cluster() as usize;
+            self.rd_cluster = entry.first_cluster() as usize;
         }
 
-        let remain = (self.fat_entry.file_size as usize).saturating_sub(self.rd_off);
+        let remain = (entry.file_size as usize).saturating_sub(self.rd_off);
         let len = buf.len().min(remain);
         let cluster_bytes = bytes_per_cluster();
 
@@ -432,6 +481,53 @@ impl file::FileDescriptor for FileDescriptor {
 
         self.rd_off += total;
 
+        total
+    }
+
+    fn write(&mut self, buf: &[u8]) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+        let cluster_bytes = bytes_per_cluster();
+        let num_cluster = |bytes: usize| bytes.div_ceil(cluster_bytes);
+
+        let entry = unsafe { &mut *self.fat_entry };
+
+        if self.wr_cluster == 0 {
+            if entry.first_cluster() != 0 {
+                self.wr_cluster = entry.first_cluster() as usize;
+            } else {
+                self.wr_cluster = allocate_cluster_chain(num_cluster(buf.len()));
+                entry.first_cluster_low = (self.wr_cluster & 0xffff) as u16;
+                entry.first_cluster_high = ((self.wr_cluster >> 16) & 0xffff) as u16;
+            }
+        }
+
+        let mut total = 0;
+        while total < buf.len() {
+            if self.wr_cluster_off == cluster_bytes {
+                let next = next_cluster(self.wr_cluster);
+                if next == END_OF_CLUSTER_CHAIN {
+                    self.wr_cluster =
+                        extend_cluster(self.wr_cluster, num_cluster(buf.len() - total));
+                } else {
+                    self.wr_cluster = next;
+                }
+                self.wr_cluster_off = 0;
+            }
+
+            let sec = unsafe {
+                let ptr = get_sector_by_cluster_mut::<u8>(self.wr_cluster);
+                core::slice::from_raw_parts_mut(ptr, cluster_bytes)
+            };
+            let n = (buf.len() - total).min(cluster_bytes - self.wr_cluster_off);
+            sec[self.wr_cluster_off..self.wr_cluster_off + n]
+                .copy_from_slice(&buf[total..total + n]);
+            total += n;
+            self.wr_cluster_off += n;
+        }
+        self.wr_off += total;
+        entry.file_size = self.wr_off as u32;
         total
     }
 }

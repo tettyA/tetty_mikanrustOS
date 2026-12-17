@@ -181,24 +181,38 @@ pub extern "C" fn sys_put_string(
             error: errno::E2BIG,
         };
     }
-    if fd == 1 {
-        let task_id = crate::task::current_task_id();
-        let slice = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, len as usize) };
-        crate::terminal::TERMINALS.with(|map| {
-            if let Some(&term_ptr) = map.get(&task_id) {
-                unsafe {
-                    (*term_ptr).print_bytes(slice);
-                }
-            }
-        });
+
+    let fd = fd as i32;
+    if fd < 0 {
         return SyscallResult {
-            value: len,
-            error: 0,
+            value: 0,
+            error: errno::EBADF,
         };
     }
-    SyscallResult {
-        value: 0,
-        error: errno::EBADF,
+
+    let len = len as usize;
+    let slice = if len == 0 {
+        &[]
+    } else {
+        let p = buf_ptr as *const u8;
+        if p.is_null() {
+            return SyscallResult {
+                value: 0,
+                error: errno::EFAULT,
+            };
+        }
+        unsafe { core::slice::from_raw_parts(p, len) }
+    };
+
+    match crate::task::write_current_task_file(fd as usize, slice) {
+        Ok(written) => SyscallResult {
+            value: written as u64,
+            error: 0,
+        },
+        Err(err) => SyscallResult {
+            value: 0,
+            error: err,
+        },
     }
 }
 /// システムコール 0x80000002 : アプリケーションを終了する
@@ -711,18 +725,19 @@ pub extern "C" fn sys_open_file(
         return SyscallResult { value: 0, error: 0 };
     }
 
-    let (dir, post_slash) = crate::fat::find_file(path, 0);
+    let (dir, post_slash) = crate::fat::find_file_mut(path, 0);
 
     // ファイルが存在せず O_CREATが指定されている場合は新規作成する
-    let entry = match dir {
-        Some(entry) => {
+    let entry_ptr = match dir {
+        Some(entry_ptr) => {
+            let entry = unsafe { &*entry_ptr };
             if entry.attr != crate::fat::Attribute::Directory && post_slash {
                 return SyscallResult {
                     value: 0,
                     error: errno::ENOENT,
                 };
             }
-            entry
+            entry_ptr
         }
         None => {
             if (flags as i32 & open_flags::O_CREAT) == 0 {
@@ -732,7 +747,7 @@ pub extern "C" fn sys_open_file(
                 };
             }
             match create_file_for_syscall(path) {
-                Ok(new_file) => unsafe { *new_file },
+                Ok(new_file) => new_file,
                 Err(err) => {
                     return SyscallResult {
                         value: 0,
@@ -743,7 +758,7 @@ pub extern "C" fn sys_open_file(
         }
     };
 
-    let fd = crate::task::open_current_task_file(Box::new(FileDescriptor::new(entry)));
+    let fd = crate::task::open_current_task_file(Box::new(FileDescriptor::new(entry_ptr)));
     SyscallResult {
         value: fd as u64,
         error: 0,

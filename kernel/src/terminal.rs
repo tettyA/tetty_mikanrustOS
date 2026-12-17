@@ -1,17 +1,10 @@
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, VecDeque},
-    format,
-    rc::Rc,
-    string::String,
-};
+use alloc::{boxed::Box, collections::VecDeque, format, rc::Rc, string::String};
 use core::cell::RefCell;
 
 use crate::{
     error::Result,
     file::FileDescriptor,
     font::{write_ascii, write_string},
-    global::Global,
     graphics::{Rectangle, Vector2D, fill_rectangle, to_color},
     keyboard::modifier,
     layer::LAYER_MANAGER,
@@ -83,7 +76,7 @@ fn list_all_entries(term: &mut Terminal, mut dir_cluster: usize) {
         dir_cluster = crate::fat::next_cluster(dir_cluster);
     }
 }
-pub static TERMINALS: Global<BTreeMap<u64, *mut Terminal>> = Global::new(BTreeMap::new());
+//pub static TERMINALS: Global<BTreeMap<u64, *mut Terminal>> = Global::new(BTreeMap::new());
 pub struct Terminal {
     task_id: u64,
     window: Option<Rc<RefCell<Window>>>,
@@ -460,10 +453,13 @@ impl Terminal {
         let argv = ArgVector::new(command, first_arg);
 
         let term_ptr = self as *mut Terminal;
-        open_current_task_file(Box::new(TerminalFileDescriptor::new(
-            self.task_id,
-            term_ptr,
-        )));
+        // fd = 0 (stdin), 1 (stdout), 2 (stderr)
+        for _ in 0..3 {
+            open_current_task_file(Box::new(TerminalFileDescriptor::new(
+                self.task_id,
+                term_ptr,
+            )));
+        }
 
         x86_64::instructions::interrupts::enable();
         let ret = app.call(&argv);
@@ -632,7 +628,7 @@ pub extern "C" fn task_terminal(task_id: u64, data: i64, _arg3: u64, _arg4: u64)
     let mut terminal = Terminal::new(task_id, show_window);
     let layer_id = terminal.layer_id();
 
-    TERMINALS.with(|map| map.insert(task_id, &mut terminal as *mut Terminal));
+    //TERMINALS.with(|map| map.insert(task_id, &mut terminal as *mut Terminal));
 
     if show_window {
         crate::layer::register_layer_task(layer_id, task_id);
@@ -782,5 +778,11 @@ impl FileDescriptor for TerminalFileDescriptor {
             }
             return 1;
         }
+    }
+    fn write(&mut self, buf: &[u8]) -> usize {
+        unsafe {
+            (*self.term).print_bytes(buf);
+        }
+        buf.len()
     }
 }
